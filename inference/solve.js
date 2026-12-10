@@ -33,7 +33,7 @@ function pattern(layout) {
   return layout.map(({ field, candidate }) => `${field}=${candidate.id}`).join(',');
 }
 
-function enumerate(domains) {
+export function enumerateLayouts(domains) {
   const ordered = domains.slice().sort((a, b) => a.viable.length - b.viable.length ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const scratch = new Array(ordered.length);
@@ -71,6 +71,11 @@ function enumerate(domains) {
   search(0, 0n);
   layouts.sort((a, b) => pattern(a).localeCompare(pattern(b), 'en'));
   return { layouts, complete, visits, overlaps, peakDepth };
+}
+
+function enumerate(domains) {
+  const { layouts, complete, visits, overlaps, peakDepth } = enumerateLayouts(domains);
+  return { layouts, complete, visits, overlaps, peakDepth, layoutCount: layouts.length };
 }
 
 function verify(layout, trials) {

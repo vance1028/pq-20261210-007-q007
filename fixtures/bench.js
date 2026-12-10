@@ -95,3 +95,56 @@ export function payloadFor({ level, temperature, conductance }, variant = 1) {
   }
   return payload;
 }
+
+export function biasedPayload(settings, bias) {
+  const payload = payloadFor(settings);
+  if (bias.level !== undefined) payload.writeInt16LE(settings.level - bias.level, 0);
+  if (bias.temperature !== undefined) {
+    payload.writeInt16BE((settings.temperature - bias.temperature) * 10, 2);
+  }
+  if (bias.conductance !== undefined) {
+    payload.writeUInt16LE(settings.conductance - bias.conductance + 100, 6);
+  }
+  return payload;
+}
+
+export const fullRanges = {
+  level: { low: -1000, high: 1000 },
+  temperature: { low: -100, high: 100 },
+  conductance: { low: 0, high: 2000 },
+};
+
+export function plannedReadings(plan, probeIds) {
+  const found = new Map(plan.probes.map(item => [item.id, item]));
+  return probeIds.map(id => ({ probe: id, values: { ...found.get(id).reference } }));
+}
+
+export function trueReadings(probeIds, settingsById, fields) {
+  return probeIds.map(id => ({
+    probe: id,
+    values: Object.fromEntries(fields.map(field => [field, settingsById.get(id)[field] ?? null])),
+  }));
+}
+
+export function suspectIntake(plan, instrument, probeIds, bias) {
+  return {
+    schema: 1,
+    plan: planIdentity(plan),
+    instrument,
+    independent: false,
+    ranges: fullRanges,
+    readings: plannedReadings(plan, probeIds),
+    bias,
+  };
+}
+
+export function independentIntake(plan, instrument, ranges, readings) {
+  return {
+    schema: 1,
+    plan: planIdentity(plan),
+    instrument,
+    independent: true,
+    ranges,
+    readings,
+  };
+}

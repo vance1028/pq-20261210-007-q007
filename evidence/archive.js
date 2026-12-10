@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { link, mkdir, open, readdir, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { CARD_LIMIT, certify, cardMaterials, verifyCard } from '../lab/cards.js';
+import {
+  CARD_LIMIT, certify, cardMaterials, cardReferences, reissueCertify, verifyCard,
+} from '../lab/cards.js';
+import { reaudit } from '../lab/reaudit.js';
 import { validatePlan, planIdentity, PLAN_BYTES } from '../protocol/plan.js';
 import { combineRecords, validateRecord, RECORD_BYTES } from '../protocol/trials.js';
+import { buildLedger, validateIntake, INTAKE_BYTES } from '../protocol/references.js';
 import {
   check, digest, fingerprint, json, parse, readBounded, sha, shape,
 } from '../protocol/rules.js';
@@ -120,6 +124,10 @@ export class EvidenceArchive {
     return join(this.#directory, 'card');
   }
 
+  get #references() {
+    return join(this.#directory, 'reference');
+  }
+
   async submit(plan, record) {
     const data = { schema: 1, plan, record: normalizedRecord(record) };
     auditBundle(data);
@@ -149,6 +157,60 @@ export class EvidenceArchive {
     const { plan } = inputs[0];
     const record = combineRecords(plan, inputs.map(item => item.record));
     return { plan, record, materials };
+  }
+
+  async submitReference(plan, intake) {
+    const normalized = validateIntake(intake, plan);
+    const data = json(normalized);
+    check(data.length <= INTAKE_BYTES, 'INPUT_LIMIT', 'reference intake is too large');
+    const id = sha(data);
+    const created = await writeObject(join(this.#references, id + '.json'), data);
+    return {
+      id,
+      plan: planIdentity(plan),
+      instrument: normalized.instrument,
+      independent: normalized.independent,
+      probes: normalized.readings.map(entry => entry.probe),
+      reused: !created,
+    };
+  }
+
+  async loadReference(id) {
+    digest(id, 'reference intake identity');
+    const material = await checkedRead(join(this.#references, id + '.json'), INTAKE_BYTES, 'reference intake');
+    check(material, 'MATERIAL_NOT_FOUND', `reference intake ${id} is missing`);
+    check(sha(material) === id, 'ARCHIVE_INTEGRITY', `reference intake ${id} changed on disk`);
+    const document = parse(material, 'reference intake');
+    check(json(document).equals(material), 'ARCHIVE_INTEGRITY',
+      `reference intake ${id} is not in archive format`);
+    return document;
+  }
+
+  async #ledger(plan, ids) {
+    check(Array.isArray(ids) && ids.length > 0 && ids.length <= 32, 'ARGUMENTS',
+      'provide one to 32 reference intake identities');
+    const unique = [...new Set(ids)].sort();
+    const intakes = [];
+    for (const id of unique) intakes.push(validateIntake(await this.loadReference(id), plan));
+    return { ledger: buildLedger(plan, intakes), references: unique };
+  }
+
+  async referenceAudit(captureIds, referenceIds) {
+    const { plan, record } = await this.loadTogether(captureIds);
+    const { ledger, references } = await this.#ledger(plan, referenceIds);
+    return reaudit(plan, record, ledger);
+  }
+
+  async reissue(captureIds, referenceIds) {
+    const { plan, record, materials } = await this.loadTogether(captureIds);
+    const { ledger, references } = await this.#ledger(plan, referenceIds);
+    const result = reissueCertify(plan, record, materials, ledger, references);
+    if (!result.issued) return result;
+    const data = json(result.card);
+    check(data.length <= CARD_LIMIT, 'INPUT_LIMIT', 'card unexpectedly exceeds the storage limit');
+    const saved = sha(data);
+    const created = await writeObject(join(this.#cards, saved + '.json'), data);
+    return { ...result, saved, reused: !created };
   }
 
   async list({ device, plan } = {}) {
@@ -188,7 +250,17 @@ export class EvidenceArchive {
   async useCard(id) {
     const material = await verifiedRead(this.#cards, id, CARD_LIMIT, 'reading card');
     const { plan, record, materials } = await this.loadTogether(cardMaterials(material));
-    return { plan, card: verifyCard(material, certify(plan, record, materials)) };
+    const references = cardReferences(material);
+    if (!references.length) {
+      return { plan, card: verifyCard(material, certify(plan, record, materials)) };
+    }
+    const intakes = [];
+    for (const ref of references) intakes.push(validateIntake(await this.loadReference(ref), plan));
+    const ledger = buildLedger(plan, intakes);
+    return {
+      plan,
+      card: verifyCard(material, reissueCertify(plan, record, materials, ledger, references)),
+    };
   }
 
   async trial(id, trialName) {
